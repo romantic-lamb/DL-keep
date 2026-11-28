@@ -1,0 +1,250 @@
+// 자리 지킴이 (DL-keep) — 본체
+// 화면을 끄거나 다른 앱으로 넘어가도 답변이 끊기지 않게 한다.
+// 서버의 도우미(keep-server.js)가 모델의 답을 끝까지 받아 두고, 이 확장은 돌아왔을 때 받은 데서부터 이어 받는다.
+// 도우미가 꺼져 있으면 아무것도 건드리지 않고 드림랜드가 평소처럼 동작한다.
+// 이 파일만 설치해도 동작하고, DL-keep.js(껍데기)로 설치하면 켤 때마다 최신 본체를 받아 온다.
+
+export const manifest = {
+  id: 'dl-keep',
+  name: '자리 지킴이',
+  version: '0.1.0',
+  author: 'romantic-lamb',
+  description: '화면을 끄거나 앱을 바꿔도 답변이 끊기지 않게, 서버가 끝까지 받아 두었다가 돌아오면 이어서 보여 줘요. 서버에 도우미(keep-server.js)가 켜져 있어야 해요. /keep 으로 상태를 봐요.',
+};
+
+const PROXY = '/api/proxy';
+const GONE_TYPE = 'vnd.dl-keep';
+const DOWN_RE = /프록시 연결 실패|ECONNREFUSED/;
+const LLM_RE = /"(messages|contents|prompt)"\s*:/;
+const STREAM_RE = /"stream"\s*:\s*true/;
+const TYPES = ['normal', 'regen', 'continue'];
+
+const abortErr = () => new DOMException('The operation was aborted.', 'AbortError');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const rid = () => { const a = new Uint8Array(12); crypto.getRandomValues(a); return Array.from(a, b => b.toString(16).padStart(2, '0')).join(''); };
+function b64(str) {
+  const bytes = new TextEncoder().encode(str); let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+class Gone extends Error { }
+
+export async function activate(api) {
+  let opt = { port: 4174 };
+  try { opt = { ...opt, ...((await api.store.get('opt', null)) || {}) }; } catch { /* 기본값 */ }
+  const helper = () => `http://127.0.0.1:${opt.port}`;
+
+  let off = false;            // 확장을 끄면 그냥 지나가게 한다
+  let up = null;              // 도우미가 켜져 있는지 (null = 아직 모름)
+  let gen = null;             // 지금 받는 답변: { chatId, type, at, jobId }
+  let armed = null;           // 받아 둔 답변을 다음 요청 대신 흘려보내기: { id, until }
+  let pending = [];           // 답변을 받다가 화면이 사라졌을 때를 위한 기록: [{ id, chatId, name, type, at }]
+  const live = new Set();     // 지금 받고 있는 요청들
+  const stats = { kept: 0, resumed: 0 };
+
+  const prev = window.fetch;  // 드림랜드의 fetch (그 앞의 것까지 포함)
+  const call = (req, signal) => prev(PROXY, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-dreamland': '1' }, body: JSON.stringify(req), signal });
+  const helperGet = (path, signal) => call({ url: helper() + path, method: 'GET' }, signal);
+  const helperPost = path => call({ url: helper() + path, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => null);
+  const isGone = r => r.status === 404 && (r.headers.get('content-type') || '').includes(GONE_TYPE);
+  const isDown = async r => { if (r.status !== 502) return false; try { return DOWN_RE.test(await r.clone().text()); } catch { return false; } };
+
+  async function ping() {
+    try { const r = await helperGet('/ping'); const j = r.ok ? await r.json() : null; up = !!(j && j.keep); }
+    catch { up = false; }
+    return up;
+  }
+  const savePending = () => api.store.set('pending', pending).catch(() => { });
+  const dropPending = id => { const n = pending.length; pending = pending.filter(p => p.id !== id); if (pending.length !== n) { savePending(); drawBanner(); } };
+  const ack = id => { void helperPost('/ack/' + id); };
+
+  // ───────── 요청 하나를 끊기지 않게 받기
+  /** 끊긴 자리(받은 바이트 수)부터 다시 잇는다. 도우미에 그 일이 없으면 Gone */
+  async function reopen(job) {
+    let wait = 400;
+    for (let n = 0; n < 45; n++) {
+      if (job.user) throw abortErr();
+      try {
+        job.ctl = new AbortController();
+        const r = await helperGet(`/job/${job.id}?from=${job.received}`, job.ctl.signal);
+        if (isGone(r)) throw new Gone('서버가 받아 둔 답변이 없어요 (도우미가 다시 켜졌을 수 있어요)');
+        if (!(await isDown(r)) && r.body) return r;
+      } catch (e) { if (e instanceof Gone) throw e; if (job.user) throw abortErr(); }
+      await sleep(wait); wait = Math.min(wait * 1.5, 5000);
+    }
+    throw new Error('서버와 다시 이어지지 않아요. 연결을 확인해 주세요.');
+  }
+
+  async function keepFetch(input, init, bodyText, llmStream) {
+    const signal = init.signal || null;
+    if (signal && signal.aborted) throw abortErr();
+    const replay = armed && gen && Date.now() < armed.until ? armed : null; if (replay) armed = null;
+    const job = { id: replay ? replay.id : rid(), received: 0, ctl: null, user: false, resumed: 0, seen: 0, main: false, reader: null };
+    const onAbort = () => { job.user = true; if (job.ctl) job.ctl.abort(); if (!replay) void helperPost('/cancel/' + job.id); };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    const end = () => { live.delete(job); if (signal) signal.removeEventListener('abort', onAbort); };
+    live.add(job);
+
+    let res;
+    try {
+      try {
+        job.ctl = new AbortController();
+        res = replay ? await helperGet(`/job/${job.id}?from=0`, job.ctl.signal)
+          : await call({ url: `${helper()}/start?id=${job.id}`, method: 'POST', headers: { 'Content-Type': 'application/json' }, bodyB64: b64(bodyText) }, job.ctl.signal);
+      } catch (e) {
+        if (job.user) throw abortErr();
+        res = await reopen(job);   // 보내는 중에 끊겼다: 도우미가 받았으면 거기서 잇는다
+      }
+      if (!replay && await isDown(res)) { up = false; end(); return prev(input, init); }   // 도우미가 꺼져 있다: 평소대로
+      if (isGone(res)) throw new Gone('서버가 받아 둔 답변이 없어요');
+    } catch (e) {
+      end();
+      if (e instanceof Gone && !replay && !job.user) return prev(input, init);   // 도우미에 닿기 전에 끊겼다: 평소대로 다시 보낸다
+      throw e;
+    }
+    stats.kept++;
+
+    // 채팅 답변이면 적어 둔다 (받는 도중 화면이 사라지면 다음에 열 때 찾아 준다)
+    if (gen) {
+      if (replay) { gen.jobId = job.id; job.main = true; }
+      else if (res.status < 400 && TYPES.includes(gen.type) && (!gen.jobId || llmStream)) {
+        if (gen.jobId) dropPending(gen.jobId);
+        gen.jobId = job.id; job.main = true;
+        pending.push({ id: job.id, chatId: gen.chatId, name: gen.name, type: gen.type, at: gen.at }); savePending();
+      }
+    }
+    const done = () => { end(); if (!job.main) ack(job.id); if (job.resumed) { stats.resumed++; api.toast('끊겼던 답변을 이어 받았어요', 'ok'); } };
+
+    if (!res.body || [204, 205, 304].includes(res.status)) { done(); return res; }
+    job.reader = res.body.getReader();
+    const body = new ReadableStream({
+      async pull(c) {
+        for (;;) {
+          let step = null;
+          try { step = await job.reader.read(); } catch { step = null; }
+          if (step && !step.done) { job.received += step.value.byteLength; c.enqueue(step.value); return; }
+          if (job.user) { end(); c.error(abortErr()); return; }
+          if (step) {   // 끝났다고 왔다: 정말 다 받았는지 도우미에 물어본다 (중간에 끊겨도 '끝'처럼 보일 수 있다)
+            let info = null;
+            try { const r = await helperGet('/info/' + job.id); info = isGone(r) ? { gone: true } : await r.json(); } catch { /* 아래에서 다시 잇는다 */ }
+            if (info && (info.gone || (info.over && info.state !== 'running'))) { done(); c.close(); return; }   // 확인할 길이 없다: 받은 데까지로 끝낸다
+            if (info && info.state !== 'running' && info.bytes === job.received) {
+              if (info.state === 'done') { done(); c.close(); }
+              else { end(); if (!job.main) ack(job.id); c.error(info.state === 'cancelled' ? abortErr() : new Error('모델 쪽 연결이 중간에 끊겼어요' + (info.err ? ` (${info.err})` : ''))); }
+              return;
+            }
+          }
+          try { const r = await reopen(job); job.reader = r.body.getReader(); job.resumed++; }
+          catch (e) { end(); c.error(job.user ? abortErr() : e); return; }
+        }
+      },
+      cancel() { onAbort(); end(); },
+    });
+    return new Response(body, { status: res.status, statusText: res.statusText, headers: { 'Content-Type': res.headers.get('content-type') || 'application/octet-stream' } });
+  }
+
+  // ───────── 드림랜드의 요청 가로채기: 서버를 거쳐 모델로 가는 것만
+  const mine = (input, init) => {
+    try {
+      if (!off && up && input === PROXY && init && String(init.method || '').toUpperCase() === 'POST' && typeof init.body === 'string') {
+        const head = init.body.slice(0, 400);
+        if (!head.includes('"bodyB64"') && !head.includes(helper())) {
+          const req = JSON.parse(init.body);
+          if (req && typeof req.url === 'string' && req.bodyB64 == null && !req.url.startsWith(helper()) && String(req.method || 'POST').toUpperCase() === 'POST') {
+            const text = typeof req.body === 'string' ? req.body : JSON.stringify(req.body || '');
+            if (LLM_RE.test(text)) return keepFetch(input, init, init.body, STREAM_RE.test(text) || /streamGenerateContent|alt=sse/.test(req.url));
+          }
+        }
+      }
+    } catch (e) { console.warn('[자리 지킴이]', e); }
+    return prev(input, init);
+  };
+  window.fetch = mine;
+
+  // ───────── 화면이 돌아왔을 때: 멈춰 있는 연결은 끊고 다시 잇는다
+  let hiddenAt = 0;
+  const onVis = () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    const away = hiddenAt ? Date.now() - hiddenAt : 0; hiddenAt = 0;
+    if (up === false) void ping().then(ok => { if (ok) void checkPending(); });
+    if (away < 4000 || !live.size) return;
+    for (const j of live) j.seen = j.received;
+    setTimeout(() => { for (const j of live) if (j.received === j.seen && !j.user && j.ctl) j.ctl.abort(); }, 1500);   // 돌아온 뒤에도 글이 안 오는 연결만
+  };
+  document.addEventListener('visibilitychange', onVis);
+
+  // ───────── 받는 도중 화면이 사라졌던 답변 되찾기
+  api.on('generate:start', ({ chat, type }) => { gen = { chatId: chat.id, name: (api.chat.roomName && api.chat.roomName(chat)) || chat.name || '', type, at: Date.now(), jobId: null }; });
+  api.on('generate:end', ({ chat }) => {
+    if (gen && gen.chatId === chat.id) { if (gen.jobId) { dropPending(gen.jobId); ack(gen.jobId); } gen = null; }
+  });
+  api.on('chat:open', () => drawBanner());
+
+  api.style(`
+.dlk-banner { position: fixed; left: 50%; bottom: calc(88px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); z-index: 900; width: max-content; max-width: min(520px, 92vw);
+  display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 14px; background: var(--panel, var(--bg, #fff)); color: var(--text, #222); border: 1px solid var(--line, rgba(0,0,0,.15)); box-shadow: var(--shadow, 0 6px 24px rgba(0,0,0,.18)); font-size: .92em; }
+.dlk-banner b { font-weight: 700; } .dlk-banner small { opacity: .7; }
+.dlk-row { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.dlk-row button { border: 1px solid var(--line, rgba(0,0,0,.2)); border-radius: 999px; padding: 6px 14px; background: none; color: inherit; font: inherit; cursor: pointer; }
+.dlk-row button.dlk-main { background: var(--text, #222); color: var(--bg, #fff); border-color: transparent; }`);
+
+  let banner = null;
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  function drawBanner() {
+    if (banner) { banner.remove(); banner = null; }
+    const p = pending.find(x => x.found && (!gen || gen.jobId !== x.id)); if (!p) return;
+    const here = (api.chat.current().chat || {}).id === p.chatId;
+    banner = el('div', 'dlk-banner'); banner.setAttribute('role', 'status');
+    const msg = el('div'); msg.append(el('b', '', '화면이 꺼진 사이 받아 둔 답변이 있어요'), el('br'), el('small', '', here ? '이 채팅에 이어서 넣을 수 있어요.' : `채팅 "${p.name || '이름 없음'}"을 열면 넣을 수 있어요.`));
+    const row = el('div', 'dlk-row');
+    const no = el('button', '', '버리기'); no.type = 'button'; no.onclick = () => { ack(p.id); dropPending(p.id); };
+    row.append(no);
+    if (here) { const yes = el('button', 'dlk-main', '채팅에 받기'); yes.type = 'button'; yes.onclick = () => void restore(p); row.append(yes); }
+    banner.append(msg, row); document.body.append(banner);
+  }
+  async function restore(p) {
+    const { chat, msgs, busy } = api.chat.current();
+    if (!chat || chat.id !== p.chatId) return;
+    if (busy) return api.toast('지금 답변을 받는 중이에요. 끝난 뒤에 다시 눌러 주세요.', 'err');
+    const last = msgs[msgs.length - 1];
+    let type = null;
+    if (p.type === 'normal') type = last && last.role === 'user' ? 'normal' : last && last.role === 'assistant' && last.ts >= p.at - 3000 ? 'regen' : null;
+    else if (last && last.role === 'assistant') type = p.type;
+    if (!type) return api.toast('채팅이 그때와 달라져서 넣을 수 없어요. 필요 없으면 버려 주세요.', 'err');
+    if (banner) { banner.remove(); banner = null; }
+    armed = { id: p.id, until: Date.now() + 20000 };
+    try { await api.chat.generate(type); }
+    finally { if (armed && armed.id === p.id) { armed = null; drawBanner(); } }   // 요청까지 가지 못했다: 다시 누를 수 있게
+  }
+  async function checkPending() {
+    if (!pending.length) return;
+    for (const p of [...pending]) {
+      if (gen && gen.jobId === p.id) continue;
+      try { const r = await helperGet('/info/' + p.id); if (isGone(r)) dropPending(p.id); else if (r.ok) p.found = true; }
+      catch { /* 다음에 다시 */ }
+    }
+    drawBanner();
+  }
+
+  api.command('keep', {
+    help: '자리 지킴이 상태를 봐요. 도우미 포트를 바꾸려면 /keep port 4174',
+    run: async arg => {
+      const m = String(arg || '').trim().match(/^port\s+(\d{2,5})$/i);
+      if (m) { opt.port = +m[1]; await api.store.set('opt', opt); }
+      const ok = await ping();
+      api.toast(ok ? `자리 지킴이: 도우미 연결됨 (포트 ${opt.port}) · 이번에 지킨 요청 ${stats.kept}개 · 이어 받은 답변 ${stats.resumed}개` : `자리 지킴이: 도우미에 닿지 않아요 (포트 ${opt.port}). 서버에서 keep-server.js 가 켜져 있는지 확인해 주세요. 지금은 평소처럼 동작해요.`, ok ? 'ok' : 'err');
+      if (ok) void checkPending();
+    },
+  });
+
+  try { pending = ((await api.store.get('pending', [])) || []).filter(p => p && p.id && Date.now() - p.at < 6 * 3600000); } catch { pending = []; }
+  void ping().then(ok => { if (ok) void checkPending(); else console.warn('[자리 지킴이] 도우미에 닿지 않아요. 평소처럼 동작해요.'); });
+  const timer = setInterval(() => { if (up === false && !document.hidden) void ping().then(ok => { if (ok) void checkPending(); }); }, 60000);
+
+  return () => {
+    off = true; clearInterval(timer);
+    document.removeEventListener('visibilitychange', onVis);
+    if (window.fetch === mine) window.fetch = prev;
+    if (banner) banner.remove();
+  };
+}
