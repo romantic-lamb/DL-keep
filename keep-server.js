@@ -10,13 +10,19 @@
 // · API 키는 여기서 다루지 않는다. 키 꼬리표는 드림랜드 서버가 평소처럼 끼워 넣는다.
 // · 받아 둔 답변은 메모리에만 있다가 건네주면 지운다 (안 찾아가면 KEEP_TTL_MIN 분 뒤에 지운다).
 //
+// · 완료 알림: 답변이 끝났는데 화면을 안 보고 있으면, 알림을 켜 둔 그 기기로 알림을 보낸다 (Web Push).
+//   기기가 준 알림 주소와 도우미의 서명 키는 KEEP_DATA 폴더에 둔다.
+//
 // 실행:  node keep-server.js
-// 설정:  KEEP_PORT(기본 4174) · DL_URL(기본 http://127.0.0.1:4173) · KEEP_TTL_MIN(기본 180)
+// 설정:  KEEP_PORT(기본 4174) · DL_URL(기본 http://127.0.0.1:4173) · KEEP_TTL_MIN(기본 180) · KEEP_DATA(기본 이 파일 옆 data 폴더)
 //        KEEP_WATCH=1 — 드림랜드에 계속 닿지 않으면 스스로 꺼진다 (도커에서 드림랜드 컨테이너가 다시 켜졌을 때 따라서 다시 켜지게)
 'use strict';
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 
-const VERSION = '0.1.1';
+const VERSION = '0.2.0';
 const PORT = Number(process.env.KEEP_PORT) || 4174;
 const DL_URL = String(process.env.DL_URL || 'http://127.0.0.1:4173').replace(/\/+$/, '');
 const TTL = (Number(process.env.KEEP_TTL_MIN) || 180) * 60000;   // 끝난 일을 들고 있는 시간
@@ -29,6 +35,77 @@ const GONE_TYPE = 'application/vnd.dl-keep+json';
 /** id → { id, at, end, state: running|done|error|cancelled, status, type, chunks[], bytes, over, ac, subs:Set, head:Promise, err } */
 const jobs = new Map();
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+// ───────── 완료 알림 (Web Push: RFC 8030 · 8291 · 8292). 바깥 라이브러리 없이 node 의 crypto 만 쓴다
+const DATA = path.resolve(process.env.KEEP_DATA || path.join(__dirname, 'data'));
+const ALERT_HOSTS = /(^|\.)(push\.apple\.com|fcm\.googleapis\.com|notify\.windows\.com|push\.services\.mozilla\.com)$/;   // 알림을 보낼 수 있는 곳: 브라우저 회사들의 알림 서버뿐
+const ALERT_SUBJECT = 'https://github.com/romantic-lamb/DL-keep';
+const b64u = buf => Buffer.from(buf).toString('base64url');
+const hmac = (key, data) => crypto.createHmac('sha256', key).update(data).digest();
+const readJson = (file, def) => { try { return JSON.parse(fs.readFileSync(path.join(DATA, file), 'utf8')); } catch { return def; } };
+function writeJson(file, obj) {
+  try { fs.mkdirSync(DATA, { recursive: true }); const f = path.join(DATA, file); fs.writeFileSync(f + '.tmp', JSON.stringify(obj), { mode: 0o600 }); fs.renameSync(f + '.tmp', f); return true; }
+  catch (e) { log('저장 실패', file, e.message); return false; }
+}
+let signer = null;   // { pub: 공개 키 65바이트(base64url), jwk: 개인 키 } — 알림 서버에 "이 도우미가 보낸 것"임을 밝히는 서명 키
+function loadSigner() {
+  if (signer) return signer;
+  signer = readJson('vapid.json', null);
+  if (!signer || !signer.pub || !signer.jwk) {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const j = publicKey.export({ format: 'jwk' });
+    signer = { pub: b64u(Buffer.concat([Buffer.from([4]), Buffer.from(j.x, 'base64url'), Buffer.from(j.y, 'base64url')])), jwk: privateKey.export({ format: 'jwk' }) };
+    if (!writeJson('vapid.json', signer)) log('서명 키를 저장하지 못했어요. 도우미를 다시 켜면 기기에서 알림을 다시 켜야 해요');
+  }
+  return signer;
+}
+/** 기기 id → { sub: { endpoint, keys: { p256dh, auth } }, at, away, lastStart } */
+const devices = new Map(Object.entries(readJson('subs.json', {})));
+const saveDevices = () => writeJson('subs.json', Object.fromEntries([...devices].filter(([, d]) => d.sub).map(([k, d]) => [k, { sub: d.sub, at: d.at }])));
+const deviceOf = id => { let d = devices.get(id); if (!d) { d = {}; devices.set(id, d); } return d; };
+
+function signFor(endpoint) {
+  const s = loadSigner(), enc = o => b64u(JSON.stringify(o));
+  const unsigned = enc({ typ: 'JWT', alg: 'ES256' }) + '.' + enc({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: ALERT_SUBJECT });
+  const sig = crypto.sign('sha256', Buffer.from(unsigned), { key: crypto.createPrivateKey({ key: s.jwk, format: 'jwk' }), dsaEncoding: 'ieee-p1363' });
+  return `vapid t=${unsigned}.${b64u(sig)}, k=${s.pub}`;
+}
+/** 알림 글을 받는 기기만 풀 수 있게 잠근다 (aes128gcm) */
+function sealFor(sub, plain) {
+  const ua = Buffer.from(sub.keys.p256dh, 'base64url'), auth = Buffer.from(sub.keys.auth, 'base64url');
+  const ecdh = crypto.createECDH('prime256v1'); const mine = ecdh.generateKeys();
+  const ikm = hmac(hmac(auth, ecdh.computeSecret(ua)), Buffer.concat([Buffer.from('WebPush: info\0'), ua, mine, Buffer.from([1])]));
+  const salt = crypto.randomBytes(16), prk = hmac(salt, ikm);
+  const cek = hmac(prk, Buffer.from('Content-Encoding: aes128gcm\0\x01')).subarray(0, 16);
+  const nonce = hmac(prk, Buffer.from('Content-Encoding: nonce\0\x01')).subarray(0, 12);
+  const gcm = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const body = Buffer.concat([gcm.update(Buffer.concat([Buffer.from(plain), Buffer.from([2])])), gcm.final(), gcm.getAuthTag()]);
+  const head = Buffer.alloc(21); salt.copy(head); head.writeUInt32BE(4096, 16); head[20] = mine.length;
+  return Buffer.concat([head, mine, body]);
+}
+async function alertDevice(deviceId, payload) {
+  const d = devices.get(deviceId); if (!d || !d.sub) return { ok: false, why: '이 기기는 알림을 켜지 않았어요' };
+  let host = ''; try { const u = new URL(d.sub.endpoint); if (u.protocol === 'https:') host = u.hostname; } catch { /* 아래에서 거른다 */ }
+  if (!ALERT_HOSTS.test(host)) return { ok: false, why: '알 수 없는 알림 서버예요: ' + host };
+  try {
+    const r = await fetch(d.sub.endpoint, { method: 'POST', headers: { Authorization: signFor(d.sub.endpoint), 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '3600', Urgency: 'high' }, body: sealFor(d.sub, JSON.stringify(payload)), signal: AbortSignal.timeout(15000) });
+    const text = r.ok ? '' : (await r.text().catch(() => '')).slice(0, 200);
+    if (r.status === 404 || r.status === 410) { delete d.sub; saveDevices(); }   // 그 기기에서 알림을 껐거나 주소가 끝났다
+    log(`알림 → ${host} ${r.status}${text ? ' ' + text : ''}`);
+    return { ok: r.ok, status: r.status, why: text };
+  } catch (e) { const why = (e && e.cause && e.cause.message) || e.message || String(e); log('알림 실패', host, why); return { ok: false, why }; }
+}
+/** 답변이 끝났을 때: 받으면서 보고 있지 않았으면 알린다 */
+function alertDone(job, watching) {
+  if (!job.notify || !job.device || job.state === 'cancelled') return;
+  const d = devices.get(job.device); if (!d || !d.sub) return;
+  if (watching && !d.away) return;
+  const title = job.title || 'Dreamland';
+  if (job.state === 'done' && job.status < 400) { void alertDevice(job.device, { title, body: '답변이 도착했어요', tag: 'dl-keep' }); return; }
+  // 실패는 조금 기다린다: 그 사이 같은 기기가 다시 시도하면(자동 재시도) 알리지 않는다
+  const t = job.end;
+  setTimeout(() => { if ((d.lastStart || 0) <= t) void alertDevice(job.device, { title, body: '답변을 받지 못했어요. 열어서 확인해 주세요', tag: 'dl-keep' }); }, 8000).unref();
+}
 
 function send(res, status, obj, type = 'application/json') {
   const buf = Buffer.from(typeof obj === 'string' ? obj : JSON.stringify(obj));
@@ -47,8 +124,8 @@ function readBody(req) {
   });
 }
 
-function start(id, raw) {
-  const job = { id, at: Date.now(), end: 0, state: 'running', status: 0, type: '', chunks: [], bytes: 0, over: false, ac: new AbortController(), subs: new Set(), err: '' };
+function start(id, raw, meta = {}) {
+  const job = { ...meta, id, at: Date.now(), end: 0, state: 'running', status: 0, type: '', chunks: [], bytes: 0, over: false, ac: new AbortController(), subs: new Set(), err: '' };
   let headReady; job.head = new Promise(r => { headReady = r; });
   jobs.set(id, job);
   const push = buf => {
@@ -69,7 +146,9 @@ function start(id, raw) {
       headReady();
     } finally {
       job.end = Date.now();
+      const watching = job.subs.size > 0;
       for (const fn of job.subs) fn(null);
+      try { alertDone(job, watching); } catch (e) { log('알림 오류', e.message); }
       log(`#${id.slice(0, 6)} ${job.state} ${job.status} ${job.bytes}B ${((job.end - job.at) / 1000).toFixed(1)}s${job.err ? ' — ' + job.err : ''}`);
     }
   })();
@@ -98,7 +177,19 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
     const [, cmd, id = ''] = url.pathname.split('/');
-    if (cmd === 'ping') return send(res, 200, { ok: true, keep: VERSION, jobs: jobs.size });
+    if (cmd === 'ping') return send(res, 200, { ok: true, keep: VERSION, jobs: jobs.size, alerts: true });
+    // 완료 알림: 서명 공개 키 · 기기 등록/해제 · 자리 비움 표시 · 시험 알림
+    if (cmd === 'vapid') return send(res, 200, { ok: true, key: loadSigner().pub });
+    if (cmd === 'away' || cmd === 'back') { const d = devices.get(id); if (d) d.away = cmd === 'away'; return send(res, 200, { ok: true }); }
+    if (cmd === 'sub' && req.method === 'POST') {
+      if (!/^[\w-]{8,64}$/.test(id)) return send(res, 400, { error: 'keep: bad device' });
+      let sub; try { sub = JSON.parse((await readBody(req)).toString('utf8')); } catch { sub = null; }
+      if (!sub || typeof sub.endpoint !== 'string' || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) return send(res, 400, { error: 'keep: bad subscription' });
+      const d = deviceOf(id); d.sub = { endpoint: sub.endpoint, keys: { p256dh: String(sub.keys.p256dh), auth: String(sub.keys.auth) } }; d.at = Date.now();
+      return send(res, 200, { ok: true, saved: saveDevices() });
+    }
+    if (cmd === 'unsub') { const d = devices.get(id); if (d) { delete d.sub; saveDevices(); } return send(res, 200, { ok: true }); }
+    if (cmd === 'testalert') return send(res, 200, await alertDevice(id, { title: 'Dreamland', body: '알림이 잘 와요', tag: 'dl-keep-test' }));
     if (cmd === 'start' && req.method === 'POST') {
       const jid = url.searchParams.get('id') || '';
       if (!/^[\w-]{8,64}$/.test(jid)) return send(res, 400, { error: 'keep: bad id' });
@@ -109,7 +200,9 @@ const server = http.createServer(async (req, res) => {
       if (/^(127\.0\.0\.1|localhost|\[::1\]):/.test(host) && host.endsWith(':' + PORT)) return send(res, 400, { error: 'keep: loop' });
       if (jobs.has(jid)) return serve(jobs.get(jid), 0, req, res);
       if (jobs.size >= JOBS_MAX) sweep(true);
-      return serve(start(jid, raw), 0, req, res);
+      const device = url.searchParams.get('device') || '';
+      if (device) { const d = deviceOf(device); d.lastStart = Date.now(); d.away = false; }
+      return serve(start(jid, raw, { device, notify: url.searchParams.get('notify') === '1', title: (url.searchParams.get('title') || '').slice(0, 80) }), 0, req, res);
     }
     const job = jobs.get(id);
     if (cmd === 'job') { if (!job) return gone(res); return serve(job, Math.max(0, Number(url.searchParams.get('from')) || 0), req, res); }
@@ -150,4 +243,5 @@ server.on('error', e => {
   else console.error(e);
   process.exit(1);
 });
-server.listen(PORT, '127.0.0.1', () => log(`자리 지킴이 도우미 ${VERSION} — 127.0.0.1:${PORT} → ${DL_URL}`));
+server.listen(PORT, '127.0.0.1', () => { loadSigner(); log(`자리 지킴이 도우미 ${VERSION} — 127.0.0.1:${PORT} → ${DL_URL} · 알림 켠 기기 ${[...devices.values()].filter(d => d.sub).length}대`); });
+module.exports = { sealFor, signFor, loadSigner };

@@ -1,0 +1,10 @@
+{
+  "name": "Dreamland",
+  "short_name": "Dreamland",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#1b1b1d",
+  "theme_color": "#1b1b1d",
+  "icons": [{ "src": "/css/apple-touch-icon.png", "sizes": "180x180", "type": "image/png" }]
+}

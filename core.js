@@ -7,7 +7,7 @@
 export const manifest = {
   id: 'dl-keep',
   name: '자리 지킴이',
-  version: '0.2.0',
+  version: '0.3.0',
   author: 'romantic-lamb',
   description: '화면을 끄거나 앱을 바꿔도 답변이 끊기지 않게, 서버가 끝까지 받아 두었다가 돌아오면 이어서 보여 줘요. 서버에 도우미(keep-server.js)가 켜져 있어야 해요. /keep 으로 상태를 봐요.',
 };
@@ -18,6 +18,14 @@ const DOWN_RE = /프록시 연결 실패|ECONNREFUSED/;
 const LLM_RE = /"(messages|contents|prompt)"\s*:/;
 const STREAM_RE = /"stream"\s*:\s*true/;
 const TYPES = ['normal', 'regen', 'continue'];
+const SW_URL = '/extensions/dl-keep-sw/sw.js';              // 완료 알림을 받아 띄우는 파일 (서버의 드림랜드 폴더에 둔다)
+const MANIFEST_URL = '/extensions/dl-keep-sw/manifest.json';
+const flag = {
+  get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* 저장소를 못 쓰는 곳 */ } },
+};
+const toB64u = bytes => btoa(String.fromCharCode.apply(null, bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const fromB64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
 
 const abortErr = () => new DOMException('The operation was aborted.', 'AbortError');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -45,7 +53,10 @@ export async function activate(api) {
   const prev = window.fetch;  // 드림랜드의 fetch (그 앞의 것까지 포함)
   const call = (req, signal) => prev(PROXY, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-dreamland': '1' }, body: JSON.stringify(req), signal });
   const helperGet = (path, signal) => call({ url: helper() + path, method: 'GET' }, signal);
-  const helperPost = path => call({ url: helper() + path, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => null);
+  const helperPost = (path, body = '{}') => call({ url: helper() + path, method: 'POST', headers: { 'Content-Type': 'application/json' }, body }).catch(() => null);
+  // 이 기기의 이름표: 완료 알림을 어느 기기로 보낼지 도우미가 알아보는 데 쓴다
+  let device = flag.get('dlk-device'); if (!device) { device = rid(); flag.set('dlk-device', device); }
+  const alertsOn = () => flag.get('dlk-alerts') === '1';
   const isGone = r => r.status === 404 && (r.headers.get('content-type') || '').includes(GONE_TYPE);
   const isDown = async r => { if (r.status !== 502) return false; try { return DOWN_RE.test(await r.clone().text()); } catch { return false; } };
 
@@ -90,7 +101,7 @@ export async function activate(api) {
       try {
         job.ctl = new AbortController();
         res = replay ? await helperGet(`/job/${job.id}?from=0`, job.ctl.signal)
-          : await call({ url: `${helper()}/start?id=${job.id}`, method: 'POST', headers: { 'Content-Type': 'application/json' }, bodyB64: b64(bodyText) }, job.ctl.signal);
+          : await call({ url: `${helper()}/start?id=${job.id}${alertsOn() && gen && TYPES.includes(gen.type) && (!gen.jobId || llmStream) ? `&device=${device}&notify=1&title=${encodeURIComponent(gen.name || '')}` : ''}`, method: 'POST', headers: { 'Content-Type': 'application/json' }, bodyB64: b64(bodyText) }, job.ctl.signal);
       } catch (e) {
         if (job.user) throw abortErr();
         res = await reopen(job);   // 보내는 중에 끊겼다: 도우미가 받았으면 거기서 잇는다
@@ -171,7 +182,13 @@ export async function activate(api) {
   // ───────── 화면이 돌아왔을 때: 멈춰 있는 연결은 끊고 다시 잇는다
   let hiddenAt = 0;
   const onVis = () => {
-    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (document.hidden) {
+      hiddenAt = Date.now();
+      // 화면을 떠난다고 도우미에 알린다 (그 사이 답변이 끝나면 알림을 보내게). 화면이 멈추기 직전이라 keepalive 로 보낸다
+      if (alertsOn() && up) { try { void prev(PROXY, { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json', 'x-dreamland': '1' }, body: JSON.stringify({ url: `${helper()}/away/${device}`, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }) }).catch(() => { }); } catch { /* 못 보내도 연결이 끊기면 도우미가 알아챈다 */ } }
+      return;
+    }
+    if (alertsOn() && up) void helperPost('/back/' + device);
     const away = hiddenAt ? Date.now() - hiddenAt : 0; hiddenAt = 0;
     if (up === false) void ping().then(ok => { if (ok) void checkPending(); });
     if (away < 4000 || !live.size) return;
@@ -193,7 +210,91 @@ export async function activate(api) {
 .dlk-banner b { font-weight: 700; } .dlk-banner small { opacity: .7; }
 .dlk-row { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .dlk-row button { border: 1px solid var(--line, rgba(0,0,0,.2)); border-radius: 999px; padding: 6px 14px; background: none; color: inherit; font: inherit; cursor: pointer; }
-.dlk-row button.dlk-main { background: var(--text, #222); color: var(--bg, #fff); border-color: transparent; }`);
+.dlk-row button.dlk-main { background: var(--text, #222); color: var(--bg, #fff); border-color: transparent; }
+.dlk-banner.dlk-alerts { bottom: calc(200px + env(safe-area-inset-bottom, 0px)); }`);
+
+  // ───────── 완료 알림 (이 기기에서 켜야 온다. 아이폰은 홈 화면에 추가한 드림랜드에서만)
+  const canAlert = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone = () => navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  async function swReady() {
+    const reg = await navigator.serviceWorker.register(SW_URL);
+    if (reg.active) return reg;
+    const w = reg.installing || reg.waiting;
+    if (w) await new Promise((ok, no) => {
+      const t = setTimeout(() => no(new Error('알림 파일이 준비되지 않았어요. 잠시 뒤 다시 눌러 주세요.')), 10000);
+      w.addEventListener('statechange', () => { if (w.state === 'activated') { clearTimeout(t); ok(); } else if (w.state === 'redundant') { clearTimeout(t); no(new Error('알림 파일을 설치하지 못했어요.')); } });
+    });
+    return reg;
+  }
+  /** 이 기기의 알림 주소를 도우미에 알려 둔다 (도우미의 서명 키가 바뀌었으면 새로 받는다) */
+  async function syncAlerts(reg) {
+    const r = await helperGet('/vapid'); const key = r.ok ? (await r.json()).key : '';
+    if (!key) throw new Error('서버의 도우미가 알림을 지원하지 않아요. 도우미를 새 버전으로 바꿔 주세요.');
+    let sub = await reg.pushManager.getSubscription();
+    if (sub) { const cur = sub.options && sub.options.applicationServerKey ? toB64u(new Uint8Array(sub.options.applicationServerKey)) : ''; if (cur && cur !== key) { await sub.unsubscribe(); sub = null; } }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromB64u(key) });
+    const res = await helperPost('/sub/' + device, JSON.stringify(sub.toJSON()));
+    if (!res || !res.ok) throw new Error('도우미에 이 기기를 등록하지 못했어요.');
+  }
+  async function enableAlerts() {
+    const perm = await Notification.requestPermission();   // 누른 직후에 바로 물어야 한다 (아이폰은 누른 순간에만 물을 수 있다)
+    if (perm !== 'granted') return api.toast('알림이 허용되지 않았어요. 기기 설정에서 드림랜드의 알림을 켠 뒤 다시 눌러 주세요.', 'err');
+    try {
+      const chk = await prev(SW_URL, { cache: 'no-store' }).catch(() => null);
+      if (!chk || !chk.ok) throw new Error('서버에 알림 파일(sw.js)이 없어요. 설치 안내의 서버 명령을 다시 실행해 주세요.');
+      await syncAlerts(await swReady());
+      flag.set('dlk-alerts', '1'); drawAlertCard(true);
+      api.toast('완료 알림을 켰어요. 시험 알림으로 확인해 보세요.', 'ok');
+    } catch (e) { console.error('[자리 지킴이]', e); api.toast('알림을 켜지 못했어요: ' + (e && e.message || e), 'err'); }
+  }
+  async function disableAlerts() {
+    flag.set('dlk-alerts', null);
+    try { const reg = await navigator.serviceWorker.getRegistration(SW_URL); const sub = reg && await reg.pushManager.getSubscription(); if (sub) await sub.unsubscribe(); } catch { /* 이미 없다 */ }
+    void helperPost('/unsub/' + device);
+    api.toast('이 기기의 완료 알림을 껐어요.', 'ok');
+  }
+  async function testAlert() {
+    const r = await helperPost('/testalert/' + device); let j = null; try { j = r && await r.json(); } catch { /* 아래에서 알린다 */ }
+    if (j && j.ok) api.toast('시험 알림을 보냈어요. 화면을 끄거나 다른 앱으로 가서 기다려 보세요.', 'ok');
+    else api.toast('시험 알림을 보내지 못했어요' + (j ? ` (${j.status || ''} ${j.why || ''})`.replace(/\(\s*\)/, '') : '. 도우미에 닿지 않아요.'), 'err');
+  }
+  let alertCard = null;
+  function drawAlertCard(show) {
+    if (alertCard) { alertCard.remove(); alertCard = null; }
+    if (!show) return;
+    alertCard = el('div', 'dlk-banner dlk-alerts'); alertCard.setAttribute('role', 'dialog');
+    const msg = el('div'), row = el('div', 'dlk-row');
+    const add = (label, fn, main) => { const b = el('button', main ? 'dlk-main' : '', label); b.type = 'button'; b.onclick = fn; row.append(b); };
+    const close = () => { flag.set('dlk-alerts-asked', '1'); drawAlertCard(false); };
+    if (!canAlert()) {
+      msg.append(el('b', '', '이 화면에서는 알림을 받을 수 없어요'), el('br'), el('small', '', isIos && !standalone() ? '아이폰은 사파리 공유 버튼 › "홈 화면에 추가"로 만든 드림랜드에서만 알림을 받을 수 있어요. 그렇게 연 드림랜드에서 /keep alert 를 다시 쳐 주세요.' : '이 브라우저가 알림을 지원하지 않아요.'));
+      add('닫기', close);
+    } else if (alertsOn()) {
+      msg.append(el('b', '', '완료 알림이 켜져 있어요'), el('br'), el('small', '', '화면을 안 보는 사이 답변이 끝나면 이 기기로 알려 드려요.'));
+      add('끄기', () => { void disableAlerts(); drawAlertCard(false); }); add('닫기', close); add('시험 알림 보내기', () => void testAlert(), true);
+    } else {
+      msg.append(el('b', '', '답변이 끝나면 알림을 받을까요?'), el('br'), el('small', '', '화면을 끄거나 다른 앱에 있을 때 답변이 끝나면 이 기기로 알려 드려요.'));
+      add('나중에', close); add('알림 켜기', () => void enableAlerts(), true);
+    }
+    alertCard.append(msg, row); document.body.append(alertCard);
+  }
+  // 홈 화면에 추가할 때 앱으로 인정받게 (아이폰 알림에 필요할 수 있다). 드림랜드에 이미 있으면 건드리지 않는다
+  async function addManifest() {
+    try {
+      if (document.querySelector('link[rel="manifest"]')) return;
+      const r = await prev(MANIFEST_URL, { cache: 'no-store' }); if (!r.ok) return;
+      const l = document.createElement('link'); l.rel = 'manifest'; l.href = MANIFEST_URL; l.dataset.ext = 'dl-keep'; document.head.append(l);
+    } catch { /* 없으면 그만 */ }
+  }
+  async function startAlerts() {
+    void addManifest();
+    if (!canAlert()) return;
+    if (alertsOn()) { if (Notification.permission === 'granted') { try { await syncAlerts(await swReady()); } catch (e) { console.warn('[자리 지킴이] 알림 등록을 새로 하지 못했어요', e); } } else flag.set('dlk-alerts', null); }
+    else if (!flag.get('dlk-alerts-asked') && Notification.permission !== 'denied') {
+      try { const r = await helperGet('/vapid'); if (r.ok && (await r.json()).key) drawAlertCard(true); } catch { /* 도우미가 옛 버전 */ }
+    }
+  }
 
   let banner = null;
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
@@ -234,19 +335,20 @@ export async function activate(api) {
   }
 
   api.command('keep', {
-    help: '자리 지킴이 상태를 봐요. 도우미 포트: /keep port 4174 · 브라우저가 모델에 바로 보내는 요청도 지키기: /keep direct on|off',
+    help: '자리 지킴이 상태를 봐요. 완료 알림 켜기/끄기/시험: /keep alert · 도우미 포트: /keep port 4174 · 브라우저가 모델에 바로 보내는 요청도 지키기: /keep direct on|off',
     run: async arg => {
       const a = String(arg || '').trim(), m = a.match(/^port\s+(\d{2,5})$/i), d = a.match(/^direct\s+(on|off)$/i);
+      if (/^(alert|alerts|알림)$/i.test(a)) { if (up === false) await ping(); return drawAlertCard(true); }
       if (m) { opt.port = +m[1]; await api.store.set('opt', opt); }
       if (d) { opt.direct = d[1].toLowerCase() === 'on'; await api.store.set('opt', opt); }
       const ok = await ping();
-      api.toast(ok ? `자리 지킴이: 도우미 연결됨 (포트 ${opt.port}) · 이번에 지킨 요청 ${stats.kept}개 (바로 보내던 것 ${stats.direct}개) · 이어 받은 답변 ${stats.resumed}개 · 받는 중 ${live.size}개` : `자리 지킴이: 도우미에 닿지 않아요 (포트 ${opt.port}). 서버에서 keep-server.js 가 켜져 있는지 확인해 주세요. 지금은 평소처럼 동작해요.`, ok ? 'ok' : 'err');
+      api.toast(ok ? `자리 지킴이: 도우미 연결됨 (포트 ${opt.port}) · 이번에 지킨 요청 ${stats.kept}개 (바로 보내던 것 ${stats.direct}개) · 이어 받은 답변 ${stats.resumed}개 · 받는 중 ${live.size}개 · 완료 알림 ${alertsOn() ? '켜짐' : '꺼짐 (/keep alert)'}` : `자리 지킴이: 도우미에 닿지 않아요 (포트 ${opt.port}). 서버에서 keep-server.js 가 켜져 있는지 확인해 주세요. 지금은 평소처럼 동작해요.`, ok ? 'ok' : 'err');
       if (ok) void checkPending();
     },
   });
 
   try { pending = ((await api.store.get('pending', [])) || []).filter(p => p && p.id && Date.now() - p.at < 6 * 3600000); } catch { pending = []; }
-  void ping().then(ok => { if (ok) void checkPending(); else console.warn('[자리 지킴이] 도우미에 닿지 않아요. 평소처럼 동작해요.'); });
+  void ping().then(ok => { if (ok) { void checkPending(); void startAlerts(); } else console.warn('[자리 지킴이] 도우미에 닿지 않아요. 평소처럼 동작해요.'); });
   const timer = setInterval(() => { if (up === false && !document.hidden) void ping().then(ok => { if (ok) void checkPending(); }); }, 60000);
 
   return () => {
@@ -254,5 +356,7 @@ export async function activate(api) {
     document.removeEventListener('visibilitychange', onVis);
     if (window.fetch === mine) window.fetch = prev;
     if (banner) banner.remove();
+    if (alertCard) alertCard.remove();
+    const l = document.querySelector('link[rel="manifest"][data-ext="dl-keep"]'); if (l) l.remove();
   };
 }

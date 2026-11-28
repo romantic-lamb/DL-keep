@@ -27,19 +27,20 @@
 
 ```bash
 mkdir -p ~/dl-keep && cd ~/dl-keep
-curl -fsSL -o keep-server.js https://raw.githubusercontent.com/romantic-lamb/DL-keep/main/keep-server.js
-P=$(docker exec dreamland printenv PORT 2>/dev/null); P=${P:-4173}
-docker rm -f dl-keep 2>/dev/null
-docker run -d --name dl-keep --restart unless-stopped --network container:dreamland \
-  -e DL_URL=http://127.0.0.1:$P -e KEEP_WATCH=1 -v ~/dl-keep:/app:ro node:22-alpine node /app/keep-server.js
-sleep 2; docker logs dl-keep --tail 3; docker exec dreamland wget -qO- http://127.0.0.1:4174/ping; echo
+curl -fsSL -o install-docker.sh "https://raw.githubusercontent.com/romantic-lamb/DL-keep/main/install-docker.sh?$(date +%s)"
+sh install-docker.sh
 ```
 
-마지막에 `{"ok":true,"keep":"0.1.1",...}` 이 보이면 됩니다.
+(컨테이너 이름이 다르면 `sh install-docker.sh 이름`.) 이 파일은 최신 도우미를 받고, 알림 파일(`sw.js`)을 드림랜드 폴더의 `extensions/dl-keep-sw/`에 넣고, 도우미 컨테이너 `dl-keep`을 새로 켭니다. 끝에 아래처럼 보이면 됩니다.
+
+```
+── 도우미:    {"ok":true,"keep":"0.2.0","jobs":0,"alerts":true}
+── 알림 파일: // 자리 지킴이 (DL-keep) — 완료 알림을 받아 띄우는 파일 (service worker)
+```
 
 - 드림랜드 컨테이너를 **다시 켜면**(restart) 도우미는 1~2분 안에 스스로 다시 붙습니다.
-- 드림랜드 컨테이너를 **새로 만들면**(업데이트하며 지우고 다시 만들기, `docker compose up` 으로 다시 만들기) 위 명령을 한 번 더 실행해야 합니다.
-- 도우미를 새 버전으로 바꿀 때도 위 명령을 그대로 다시 실행합니다.
+- 드림랜드 컨테이너를 **새로 만들면**(업데이트하며 지우고 다시 만들기, `docker compose up` 으로 다시 만들기) `sh ~/dl-keep/install-docker.sh` 를 한 번 더 실행해야 합니다.
+- 도우미를 새 버전으로 바꿀 때도 위 세 줄을 그대로 다시 실행합니다. 알림을 켠 기기 목록은 `~/dl-keep/data`에 남아 있어 그대로 이어집니다.
 - 기록 보기: `docker logs dl-keep --tail 30`
 
 ### 드림랜드를 서버에 직접 깔아 돌릴 때 (node 가 서버에 있을 때)
@@ -73,6 +74,7 @@ systemctl status dl-keep --no-pager | head -5
 
 - 드림랜드를 4173이 아닌 포트로 돌리고 있으면 `DL_URL`의 숫자를 그 포트로 바꿉니다.
 - 새 버전으로 바꿀 때: `curl` 줄을 다시 실행하고 `sudo systemctl restart dl-keep`.
+- 완료 알림을 쓰려면 저장소의 `sw.js` · `manifest.json` 을 드림랜드 폴더의 `extensions/dl-keep-sw/` 에 넣습니다.
 - 기록 보기: `journalctl -u dl-keep -n 30 --no-pager`
 
 어느 쪽이든 도우미는 서버 안(127.0.0.1)에서만 듣습니다. 방화벽이나 nginx/Caddy 설정은 건드릴 필요가 없습니다.
@@ -96,8 +98,14 @@ https://github.com/romantic-lamb/DL-keep/blob/main/DL-keep.js
 
 ## 알림
 
-- PC: 드림랜드에 이미 있는 기능을 켜면 됩니다. 설정 › 소리와 알림의 "답변이 오면 소리 내기", 설정 › 채팅의 "화면을 안 보고 있을 때 온 연락을 알림으로 받기".
-- 아이폰: 화면이 꺼져 있을 때 오는 알림은 푸시가 있어야 해서 아직 없습니다.
+화면을 안 보는 사이 답변이 끝나면 그 기기로 **완료 알림**을 보냅니다. 화면이 꺼져 있거나 드림랜드가 닫혀 있어도 옵니다. 보고 있을 때는 보내지 않습니다.
+
+- 켜기: 알림을 받을 기기에서 드림랜드를 열고 입력창에 `/keep alert` → **알림 켜기**. 같은 카드에서 **시험 알림 보내기**와 **끄기**를 할 수 있습니다. 기기마다 따로 켭니다.
+- **아이폰**은 사파리 탭에서는 안 되고, 공유 버튼 › **홈 화면에 추가**로 만든 드림랜드에서만 됩니다 (iOS 16.4 이상).
+- 알림에는 채팅 이름과 "답변이 도착했어요"만 담깁니다. 답변 내용은 담지 않습니다.
+- 알림은 애플 · 구글 같은 브라우저 회사의 알림 서버를 거쳐 가고, 내용은 받는 기기만 풀 수 있게 잠겨서 갑니다.
+- 안 올 때: 서버에서 `docker logs dl-keep --tail 20` 을 보면 `알림 → 서버이름 응답코드` 줄이 남습니다 (201 이면 알림 서버가 받은 것).
+- PC에서 탭만 가려 둔 정도라면 드림랜드에 원래 있는 기능으로도 충분합니다. 설정 › 소리와 알림의 "답변이 오면 소리 내기", 설정 › 채팅의 "화면을 안 보고 있을 때 온 연락을 알림으로 받기".
 
 ## 설정
 
