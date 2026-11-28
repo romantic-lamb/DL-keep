@@ -12,10 +12,11 @@
 //
 // 실행:  node keep-server.js
 // 설정:  KEEP_PORT(기본 4174) · DL_URL(기본 http://127.0.0.1:4173) · KEEP_TTL_MIN(기본 180)
+//        KEEP_WATCH=1 — 드림랜드에 계속 닿지 않으면 스스로 꺼진다 (도커에서 드림랜드 컨테이너가 다시 켜졌을 때 따라서 다시 켜지게)
 'use strict';
 const http = require('http');
 
-const VERSION = '0.1.0';
+const VERSION = '0.1.1';
 const PORT = Number(process.env.KEEP_PORT) || 4174;
 const DL_URL = String(process.env.DL_URL || 'http://127.0.0.1:4173').replace(/\/+$/, '');
 const TTL = (Number(process.env.KEEP_TTL_MIN) || 180) * 60000;   // 끝난 일을 들고 있는 시간
@@ -133,6 +134,16 @@ function sweep(hard) {
   }
 }
 setInterval(sweep, 60000).unref();
+
+// 도커에서 드림랜드 컨테이너의 네트워크를 빌려 쓸 때: 드림랜드가 다시 켜지면 빌린 네트워크가 사라진다.
+// 닿지 않는 채로 90초가 지나면 꺼져서, 도커가 다시 켜 주며 새 네트워크에 붙게 한다
+if (process.env.KEEP_WATCH === '1') {
+  let miss = 0;
+  setInterval(async () => {
+    try { const r = await fetch(DL_URL + '/api/ping', { signal: AbortSignal.timeout(5000) }); miss = r.ok ? 0 : miss + 1; } catch { miss++; }
+    if (miss >= 3) { log('드림랜드에 닿지 않아 다시 시작해요'); process.exit(1); }
+  }, 30000).unref();
+}
 
 server.on('error', e => {
   if (e.code === 'EADDRINUSE') console.error(`${PORT}번 포트를 이미 쓰고 있어요. 도우미가 이미 켜져 있거나, KEEP_PORT 로 다른 번호를 정해 주세요.`);

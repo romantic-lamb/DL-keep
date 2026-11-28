@@ -19,7 +19,30 @@
 
 ## 1. 서버에 도우미 켜기
 
-드림랜드가 도는 서버에 SSH로 들어가서:
+드림랜드를 어떻게 돌리는지에 따라 둘 중 하나를 고릅니다. 도우미는 드림랜드와 **같은 127.0.0.1**을 써야 합니다.
+
+### 드림랜드가 도커 컨테이너일 때
+
+도우미도 컨테이너로 띄우고, 드림랜드 컨테이너의 네트워크를 같이 쓰게 합니다. 아래는 드림랜드 컨테이너 이름이 `dreamland`일 때입니다.
+
+```bash
+mkdir -p ~/dl-keep && cd ~/dl-keep
+curl -fsSL -o keep-server.js https://raw.githubusercontent.com/romantic-lamb/DL-keep/main/keep-server.js
+P=$(docker exec dreamland printenv PORT 2>/dev/null); P=${P:-4173}
+docker rm -f dl-keep 2>/dev/null
+docker run -d --name dl-keep --restart unless-stopped --network container:dreamland \
+  -e DL_URL=http://127.0.0.1:$P -e KEEP_WATCH=1 -v ~/dl-keep:/app:ro node:22-alpine node /app/keep-server.js
+sleep 2; docker logs dl-keep --tail 3; docker exec dreamland wget -qO- http://127.0.0.1:4174/ping; echo
+```
+
+마지막에 `{"ok":true,"keep":"0.1.1",...}` 이 보이면 됩니다.
+
+- 드림랜드 컨테이너를 **다시 켜면**(restart) 도우미는 1~2분 안에 스스로 다시 붙습니다.
+- 드림랜드 컨테이너를 **새로 만들면**(업데이트하며 지우고 다시 만들기, `docker compose up` 으로 다시 만들기) 위 명령을 한 번 더 실행해야 합니다.
+- 도우미를 새 버전으로 바꿀 때도 위 명령을 그대로 다시 실행합니다.
+- 기록 보기: `docker logs dl-keep --tail 30`
+
+### 드림랜드를 서버에 직접 깔아 돌릴 때 (node 가 서버에 있을 때)
 
 ```bash
 mkdir -p ~/dl-keep && cd ~/dl-keep
@@ -27,7 +50,7 @@ curl -fsSL -o keep-server.js https://raw.githubusercontent.com/romantic-lamb/DL-
 node keep-server.js
 ```
 
-`자리 지킴이 도우미 0.1.0 — 127.0.0.1:4174 → http://127.0.0.1:4173` 이 보이면 됩니다. `Ctrl+C`로 끄고, 서버가 재부팅돼도 계속 켜져 있게 등록합니다.
+`자리 지킴이 도우미 … — 127.0.0.1:4174 → http://127.0.0.1:4173` 이 보이면 `Ctrl+C`로 끄고, 서버가 재부팅돼도 계속 켜져 있게 등록합니다.
 
 ```bash
 sudo tee /etc/systemd/system/dl-keep.service >/dev/null <<UNIT
@@ -49,9 +72,10 @@ systemctl status dl-keep --no-pager | head -5
 ```
 
 - 드림랜드를 4173이 아닌 포트로 돌리고 있으면 `DL_URL`의 숫자를 그 포트로 바꿉니다.
-- 도우미는 서버 안(127.0.0.1)에서만 듣습니다. 방화벽이나 nginx/Caddy 설정은 건드릴 필요가 없습니다.
-- 도우미를 새 버전으로 바꿀 때: 위 `curl` 줄을 다시 실행하고 `sudo systemctl restart dl-keep`.
+- 새 버전으로 바꿀 때: `curl` 줄을 다시 실행하고 `sudo systemctl restart dl-keep`.
 - 기록 보기: `journalctl -u dl-keep -n 30 --no-pager`
+
+어느 쪽이든 도우미는 서버 안(127.0.0.1)에서만 듣습니다. 방화벽이나 nginx/Caddy 설정은 건드릴 필요가 없습니다.
 
 ## 2. 드림랜드에 확장 설치
 
