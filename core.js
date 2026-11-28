@@ -7,7 +7,7 @@
 export const manifest = {
   id: 'dl-keep',
   name: '자리 지킴이',
-  version: '0.1.0',
+  version: '0.2.0',
   author: 'romantic-lamb',
   description: '화면을 끄거나 앱을 바꿔도 답변이 끊기지 않게, 서버가 끝까지 받아 두었다가 돌아오면 이어서 보여 줘요. 서버에 도우미(keep-server.js)가 켜져 있어야 해요. /keep 으로 상태를 봐요.',
 };
@@ -30,7 +30,7 @@ function b64(str) {
 class Gone extends Error { }
 
 export async function activate(api) {
-  let opt = { port: 4174 };
+  let opt = { port: 4174, direct: true };
   try { opt = { ...opt, ...((await api.store.get('opt', null)) || {}) }; } catch { /* 기본값 */ }
   const helper = () => `http://127.0.0.1:${opt.port}`;
 
@@ -40,7 +40,7 @@ export async function activate(api) {
   let armed = null;           // 받아 둔 답변을 다음 요청 대신 흘려보내기: { id, until }
   let pending = [];           // 답변을 받다가 화면이 사라졌을 때를 위한 기록: [{ id, chatId, name, type, at }]
   const live = new Set();     // 지금 받고 있는 요청들
-  const stats = { kept: 0, resumed: 0 };
+  const stats = { kept: 0, resumed: 0, direct: 0 };
 
   const prev = window.fetch;  // 드림랜드의 fetch (그 앞의 것까지 포함)
   const call = (req, signal) => prev(PROXY, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-dreamland': '1' }, body: JSON.stringify(req), signal });
@@ -156,6 +156,13 @@ export async function activate(api) {
           }
         }
       }
+      // 브라우저가 모델에 바로 보내는 요청 (Vertex · 서버를 거치지 않는 연결): 서버를 거쳐 보내게 바꿔서 지킨다
+      if (!off && up && opt.direct !== false && typeof input === 'string' && /^https?:\/\//i.test(input) && init && String(init.method || '').toUpperCase() === 'POST' && typeof init.body === 'string'
+        && new URL(input).origin !== location.origin && LLM_RE.test(init.body)) {
+        const hs = init.headers instanceof Headers ? Object.fromEntries(init.headers.entries()) : { ...(init.headers || {}) };
+        stats.direct++;
+        return keepFetch(input, init, JSON.stringify({ url: input, method: 'POST', headers: hs, body: init.body }), STREAM_RE.test(init.body) || /streamGenerateContent|alt=sse/.test(input));
+      }
     } catch (e) { console.warn('[자리 지킴이]', e); }
     return prev(input, init);
   };
@@ -227,12 +234,13 @@ export async function activate(api) {
   }
 
   api.command('keep', {
-    help: '자리 지킴이 상태를 봐요. 도우미 포트를 바꾸려면 /keep port 4174',
+    help: '자리 지킴이 상태를 봐요. 도우미 포트: /keep port 4174 · 브라우저가 모델에 바로 보내는 요청도 지키기: /keep direct on|off',
     run: async arg => {
-      const m = String(arg || '').trim().match(/^port\s+(\d{2,5})$/i);
+      const a = String(arg || '').trim(), m = a.match(/^port\s+(\d{2,5})$/i), d = a.match(/^direct\s+(on|off)$/i);
       if (m) { opt.port = +m[1]; await api.store.set('opt', opt); }
+      if (d) { opt.direct = d[1].toLowerCase() === 'on'; await api.store.set('opt', opt); }
       const ok = await ping();
-      api.toast(ok ? `자리 지킴이: 도우미 연결됨 (포트 ${opt.port}) · 이번에 지킨 요청 ${stats.kept}개 · 이어 받은 답변 ${stats.resumed}개` : `자리 지킴이: 도우미에 닿지 않아요 (포트 ${opt.port}). 서버에서 keep-server.js 가 켜져 있는지 확인해 주세요. 지금은 평소처럼 동작해요.`, ok ? 'ok' : 'err');
+      api.toast(ok ? `자리 지킴이: 도우미 연결됨 (포트 ${opt.port}) · 이번에 지킨 요청 ${stats.kept}개 (바로 보내던 것 ${stats.direct}개) · 이어 받은 답변 ${stats.resumed}개 · 받는 중 ${live.size}개` : `자리 지킴이: 도우미에 닿지 않아요 (포트 ${opt.port}). 서버에서 keep-server.js 가 켜져 있는지 확인해 주세요. 지금은 평소처럼 동작해요.`, ok ? 'ok' : 'err');
       if (ok) void checkPending();
     },
   });
